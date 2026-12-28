@@ -2,6 +2,7 @@
 import asyncio
 import logging
 from pathlib import Path
+from urllib.parse import unquote
 
 from aiohttp import web
 
@@ -27,12 +28,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     lock = asyncio.Lock()
 
     async def handle(hass: HomeAssistant, webhook_id: str, request) -> web.Response:
+        name = request.query.get("name") or request.headers.get("X-Filename", "")
+        source = request.content
+        if request.content_type.startswith("multipart/"):
+            # iOS Shortcuts "Form" body: the file part carries its own name.
+            try:
+                reader = await request.multipart()
+                while (source := await reader.next()) is not None:
+                    if getattr(source, "filename", None):
+                        break
+            except (ValueError, AssertionError):
+                source = None
+            if source is None:
+                return web.json_response({"status": "error", "error": "no file in form"}, status=400)
+            name = unquote(source.filename)
         body = bytearray()
-        async for chunk in request.content.iter_chunked(65536):
+        read = source.read_chunk if hasattr(source, "read_chunk") else source.read
+        while chunk := await read(65536):
             body.extend(chunk)
             if len(body) > MAX_BYTES:
                 return web.json_response({"status": "error", "error": "file too large"}, status=413)
-        name = request.query.get("name") or request.headers.get("X-Filename", "")
         try:
             async with lock:
                 result = await hass.async_add_executor_job(store, bytes(body), name, raw_dir)
@@ -59,7 +74,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     persistent_notification.async_create(
         hass,
         "Endereço para o Atalho iOS (é secreto, não o partilhes):\n\n"
-        f"`{base}{webhook.async_generate_path(webhook_id)}?name=NOME_DO_FICHEIRO`",
+        f"`{base}{webhook.async_generate_path(webhook_id)}`",
         "Leaf Telemetry", DOMAIN)
     return True
 
