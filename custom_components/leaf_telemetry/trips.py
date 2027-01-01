@@ -3,6 +3,7 @@ import csv
 import gzip
 import io
 import json
+import math
 import re
 import sqlite3
 from contextlib import closing
@@ -19,7 +20,7 @@ TEMP = re.compile(r"^Battery temperature #\d+$")
 # Readings that cannot be physically right are reported, never used.
 LIMITS = {"State of charge": (0, 101), "Battery health": (0, 105), "Battery capacity": (0, 250)}
 GAP = 10.0
-SUMMARY_VERSION = 1
+SUMMARY_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS pids(id INTEGER PRIMARY KEY, name TEXT UNIQUE, unit TEXT);
@@ -58,6 +59,13 @@ def _rows(path: Path, start: datetime):
             yield round((midnight + offset + seconds) * 1e6), name, value, unit
 
 
+def _valid_sample(name: str, value: float) -> bool:
+    if name not in LIMITS:
+        return True
+    lower, upper = LIMITS[name]
+    return math.isfinite(value) and lower < value <= upper
+
+
 def import_file(path: Path, db: Path) -> dict:
     """Import one stored file (idempotent) and return its trip summary."""
     start = datetime.strptime(path.name[:19], "%Y-%m-%d_%H-%M-%S")
@@ -65,15 +73,32 @@ def import_file(path: Path, db: Path) -> dict:
     with closing(_connect(db)) as con, con:
         ids = dict(con.execute("SELECT name, id FROM pids"))
         batch = []
+        invalid = set()
         for ts, name, value, unit in _rows(path, start):
+            if not _valid_sample(name, value):
+                invalid.add(name)
+                continue
             if name not in ids:
                 ids[name] = con.execute(
                     "INSERT INTO pids(name, unit) VALUES(?, ?)", (name, unit)).lastrowid
             batch.append((ts, ids[name], value, trip))
+        # On backfill, purge rejected samples written by 0.3.0 for this recording.
+        # The original compressed CSV is retained.
+        for name in invalid:
+            if name in ids:
+                lower, upper = LIMITS[name]
+                con.execute(
+                    "DELETE FROM samples WHERE trip = ? AND pid = ? "
+                    "AND (value IS NULL OR value <= ? OR value > ?)",
+                    (trip, ids[name], lower, upper))
         before = con.total_changes
         con.executemany("INSERT OR IGNORE INTO samples VALUES(?, ?, ?, ?)", batch)
         added = con.total_changes - before
         summary = summarise(con, trip)
+        previous = con.execute("SELECT summary FROM trips WHERE start = ?", (trip,)).fetchone()
+        if previous:
+            invalid.update(json.loads(previous[0]).get("invalid", []))
+        summary["invalid"] = sorted(invalid)
         summary["new_rows"] = added
         con.execute("INSERT OR REPLACE INTO trips VALUES(?, ?)", (trip, json.dumps(summary)))
         con.execute("INSERT OR REPLACE INTO files VALUES(?, ?)", (path.name, SUMMARY_VERSION))
@@ -107,7 +132,7 @@ def summarise(con: sqlite3.Connection, trip: str) -> dict:
             "WHERE s.trip = ? ORDER BY s.ts", (trip,)):
         series.setdefault(name, []).append((ts, value))
     if not series:
-        return {"recording_start": trip, "rows": 0}
+        return {"recording_start": trip, "rows": 0, "invalid": []}
     first = min(v[0][0] for v in series.values())
     last = max(v[-1][0] for v in series.values())
     duration = (last - first) / 1e6
@@ -151,8 +176,7 @@ def summarise(con: sqlite3.Connection, trip: str) -> dict:
         out["temp_min_c"], out["temp_max_c"] = min(temps), max(temps)
     if OBD in series:
         out["obd_v_min"] = min(v for _, v in series[OBD])
-    out["invalid"] = [n for n, (lo, hi) in LIMITS.items()
-                      if any(not lo <= v <= hi for _, v in series.get(n, []))]
+    out["invalid"] = []
     out.update(_cells(series))
     return out
 
